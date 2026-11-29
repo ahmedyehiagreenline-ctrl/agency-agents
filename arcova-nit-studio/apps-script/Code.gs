@@ -445,3 +445,161 @@ function json_(value) {
     .createTextOutput(JSON.stringify(value))
     .setMimeType(ContentService.MimeType.JSON);
 }
+
+/* ───────────────────────── Customer follow-up (existing customers) ─────────────────────────
+ * Ad leads arrive in the Leads tab. The customers you already have are followed up in
+ * the «متابعة العملاء» tab. importCustomers() reads the sheets listed in «مصادر العملاء»
+ * (in this spreadsheet, so no customer sheet IDs live in the code), drops contracted
+ * clients and duplicates, and appends only phones that are not in the follow-up tab yet.
+ * Running it again never touches the status, dates or notes you already wrote.
+ */
+const FOLLOW_SHEET = 'متابعة العملاء';
+const SOURCES_SHEET = 'مصادر العملاء';
+const FOLLOW_STATUSES = ['لم يتم التواصل', 'مردش', 'تم التواصل', 'مهتم', 'معاينة محجوزة', 'عرض سعر', 'تم التعاقد', 'مؤجل', 'غير مهتم', 'رقم غلط'];
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Arcova')
+    .addItem('استيراد العملاء من المصادر', 'importCustomers')
+    .addToUi();
+}
+
+function importCustomers() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const follow = ss.getSheetByName(FOLLOW_SHEET);
+  const sources = ss.getSheetByName(SOURCES_SHEET);
+  if (!follow || !sources) throw new Error('لازم يكون فيه تاب «' + FOLLOW_SHEET + '» وتاب «' + SOURCES_SHEET + '».');
+
+  const known = {};
+  const last = follow.getLastRow();
+  if (last > 1) {
+    follow.getRange(2, 2, last - 1, 1).getDisplayValues().forEach(function (r) {
+      const p = normalizeEgyptPhone_(r[0]);
+      if (p) known[p] = true;
+    });
+  }
+
+  const list = sources.getLastRow() > 1 ? sources.getRange(2, 1, sources.getLastRow() - 1, 4).getDisplayValues() : [];
+  const people = {};
+  const excluded = {};
+  const report = [];
+
+  list.forEach(function (src, order) {
+    const label = clean_(src[0]);
+    const idMatch = String(src[1]).match(/\/d\/([\w-]{20,})/) || String(src[1]).match(/^([\w-]{20,})$/);
+    if (!label || !idMatch) return;
+    const tabs = clean_(src[2]) ? clean_(src[2]).split(/[,،]/).map(clean_) : null;
+    const excludeOnly = /استبعاد/.test(src[3]);
+    let book;
+    try { book = SpreadsheetApp.openById(idMatch[1]); }
+    catch (err) { report.push(label + ': مش قادر أفتح الشيت (' + err.message + ')'); return; }
+
+    let count = 0;
+    book.getSheets().forEach(function (sh) {
+      if (tabs && tabs.indexOf(sh.getName().trim()) < 0) return;
+      if (!tabs && sh.isSheetHidden()) return;
+      const rows = readCustomerRows_(sh);
+      rows.forEach(function (r) {
+        if (excludeOnly || /تعاقد/.test(r.status)) { excluded[r.phone] = true; return; }
+        count++;
+        const old = people[r.phone];
+        const rec = { name: r.name, phone: r.phone, area: r.area, req: r.req, date: r.date, status: r.status,
+          notes: r.notes, source: label + (tabs && tabs.length === 1 ? '' : ' · ' + sh.getName().trim()), order: order };
+        if (!old || order < old.order || (order === old.order && r.date > old.date)) {
+          rec.times = (old ? old.times : 0) + 1;
+          people[r.phone] = rec;
+        } else {
+          old.times++;
+        }
+      });
+    });
+    report.push(label + ': ' + count + ' صف');
+  });
+
+  const thisYear = new Date().getFullYear();
+  const fresh = Object.keys(people).map(function (p) { return people[p]; }).filter(function (c) {
+    if (known[c.phone] || excluded[c.phone]) return false;
+    // Cancelled long ago: leave out. Cancelled in the last two years: keep, the old status is in the notes.
+    if (/لاغي|غير مهتم/.test(c.status) && (!c.date || c.date.getFullYear() < thisYear - 1)) return false;
+    return true;
+  });
+  const pergola = function (c) { return /برجول|pergola/i.test(c.req) ? 0 : 1; };
+  fresh.sort(function (a, b) {
+    return a.order - b.order || pergola(a) - pergola(b) || (b.date ? b.date.getTime() : 0) - (a.date ? a.date.getTime() : 0);
+  });
+
+  if (fresh.length) {
+    const start = Math.max(follow.getLastRow(), 1) + 1;
+    const need = start + fresh.length - follow.getMaxRows();
+    if (need > 0) follow.insertRowsAfter(follow.getMaxRows(), need + 200);
+    follow.getRange(start, 2, fresh.length, 1).setNumberFormat('@');
+    follow.getRange(start, 1, fresh.length, 2).setValues(fresh.map(function (c) { return [c.name || '—', c.phone]; }));
+    follow.getRange(start, 4, fresh.length, 4).setValues(fresh.map(function (c) {
+      return [c.area, c.req, c.source, 'لم يتم التواصل'];
+    }));
+    follow.getRange(start, 12, fresh.length, 1).setValues(fresh.map(function (c) {
+      const bits = [];
+      if (c.date) bits.push('آخر طلب: ' + Utilities.formatDate(c.date, 'Africa/Cairo', 'dd/MM/yyyy'));
+      if (c.status) bits.push('الحالة القديمة: ' + c.status);
+      if (c.times > 1) bits.push('طلب ' + c.times + ' مرات');
+      if (c.notes) bits.push(c.notes);
+      return [bits.join(' · ').slice(0, 400)];
+    }));
+    const rows = follow.getMaxRows() - 1;
+    follow.getRange(2, 7, rows, 1).setDataValidation(SpreadsheetApp.newDataValidation()
+      .requireValueInList(FOLLOW_STATUSES, true).setAllowInvalid(false).build());
+  }
+
+  const msg = 'اتضاف ' + fresh.length + ' عميل جديد لتاب «' + FOLLOW_SHEET + '».\n' +
+    'اتشال ' + Object.keys(excluded).length + ' رقم متعاقد.\n\n' + report.join('\n');
+  Logger.log(msg);
+  try { SpreadsheetApp.getUi().alert(msg); } catch (err) { /* run from the editor: the log has it */ }
+  return msg;
+}
+
+/** Finds the header row by its phone column and returns one record per row with a valid mobile. */
+function readCustomerRows_(sheet) {
+  const values = sheet.getDataRange().getValues();
+  let h = -1;
+  for (let i = 0; i < Math.min(6, values.length) && h < 0; i++) {
+    if (values[i].some(function (c) { return /موبيل|موبايل|هاتف/.test(String(c)); })) h = i;
+  }
+  if (h < 0) return [];
+  const head = values[h].map(function (c) { return String(c).replace(/\s+/g, ' ').trim(); });
+  const col = function () {
+    for (let k = 0; k < arguments.length; k++) {
+      for (let j = 0; j < head.length; j++) if (head[j].indexOf(arguments[k]) >= 0) return j;
+    }
+    return -1;
+  };
+  const c = {
+    name: col('اسم العميل', 'اسم المشروع'), phone: col('موبيل', 'موبايل', 'هاتف'), area: col('المنطقة'),
+    req: col('المطلوب', 'طلب العميل'), date: col('تاريخ طلب', 'التاريخ'),
+    status: col('حالة المعاينة', 'حاله العميل', 'حالة العميل'), price: col('القيمة', 'التسعير'), notes: col('ملاحظات')
+  };
+  const follows = [];
+  head.forEach(function (x, j) { if (/^متابع/.test(x)) follows.push(j); });
+  const get = function (r, j) { return j >= 0 && r[j] !== '' && r[j] !== null ? String(r[j]).replace(/\s+/g, ' ').trim() : ''; };
+
+  const out = [];
+  for (let i = h + 1; i < values.length; i++) {
+    const r = values[i];
+    const phone = normalizeEgyptPhone_(r[c.phone]);
+    if (!phone) continue;
+    let lastFollow = '';
+    follows.forEach(function (j) { if (get(r, j)) lastFollow = get(r, j); });
+    const d = c.date >= 0 ? toDate_(r[c.date]) : null;
+    const price = /^[0.\s]*$/.test(get(r, c.price)) ? '' : get(r, c.price);
+    const notes = [price && 'السعر: ' + price, get(r, c.notes), lastFollow && 'آخر متابعة: ' + lastFollow]
+      .filter(String).join(' · ');
+    out.push({ name: get(r, c.name), phone: phone, area: get(r, c.area), req: get(r, c.req), date: d,
+      status: get(r, c.status), notes: notes });
+  }
+  return out;
+}
+
+function toDate_(v) {
+  if (v instanceof Date && !isNaN(v)) return v.getFullYear() > 2000 && v.getFullYear() < 2100 ? v : null;
+  const m = String(v || '').match(/^(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})/);
+  return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null;
+}
