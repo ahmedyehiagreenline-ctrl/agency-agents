@@ -179,6 +179,11 @@
   var photos = function () {
     return drive.concat(C.gallery.map(function (g) { return { cat: g.cat, title: g.title, title_en: g.title_en, src: photo(g.img), thumb: photo(g.img, true) }; }));
   };
+  // Phone file names (UUIDs, IMG_1234, long digit runs) are not captions: fall back to the category name
+  var caption = function (g) {
+    var t = String(tx(g, 'title') || '').trim();
+    return /^[0-9a-f]{8}-?[0-9a-f]{4}|^(img|dsc|pxl|photo|image|whatsapp|screenshot)[\s_-]?\d|^[\d\s_-]+$/i.test(t) ? '' : t;
+  };
   function renderFilters() {
     var list = photos();
     var cats = CATS.filter(function (c) { return list.some(function (g) { return g.cat === c.id; }); });
@@ -190,7 +195,7 @@
     var list = photos().filter(function (g) { return gCat === 'all' || g.cat === gCat; });
     visible = list.slice(0, gShown);
     $('#gallery').innerHTML = visible.map(function (g, i) {
-      var c = catOf(g.cat), title = tx(g, 'title') || (c ? tx(c, 'name') : '');
+      var c = catOf(g.cat), title = caption(g) || (c ? tx(c, 'name') : '');
       return '<button type="button" class="tile" data-i="' + i + '"><img src="' + esc(g.thumb || g.src) + '" alt="' + esc(title) + '" loading="lazy"><span>' + esc(title) + '</span></button>';
     }).join('');
     $('#galleryMore').hidden = list.length <= gShown;
@@ -204,7 +209,7 @@
   var lb = $('#lb'), lbIdx = 0, lastFocus = null;
   function showLb(i) {
     lbIdx = (i + visible.length) % visible.length;
-    var g = visible[lbIdx], c = catOf(g.cat), title = tx(g, 'title') || (c ? tx(c, 'name') : '');
+    var g = visible[lbIdx], c = catOf(g.cat), title = caption(g) || (c ? tx(c, 'name') : '');
     $('#lbImg').src = g.src; $('#lbImg').alt = title; $('#lbCap').textContent = title;
   }
   $('#gallery').addEventListener('click', function (e) {
